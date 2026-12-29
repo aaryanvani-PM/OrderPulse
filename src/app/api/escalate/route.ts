@@ -6,15 +6,14 @@ import {
 } from "@/lib/escalation-engine";
 import type { EscalationTicket, PipelineTrace } from "@/lib/types";
 
-interface GeminiJsonDraft {
-  assignTo?: string;
-  ccTeams?: string[];
+interface GeminiDraft {
   title?: string;
+  owningPartner?: string;
+  ccTeams?: string[];
+  rootCause?: string;
   businessImpact?: string;
-  rootCauseSummary?: string;
-  stepsToReproduce?: string[];
-  mitigationPlan?: string[];
-  rollbackPlan?: string;
+  actionItems?: string[];
+  acceptanceCriteria?: string[];
 }
 
 export async function POST(request: NextRequest) {
@@ -28,7 +27,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error: "INVALID_TRACE",
-          message: "Request body must include a valid { trace } object from /api/pipeline/run.",
+          message:
+            "Request body must include a valid { trace } object from /api/pipeline/run.",
         },
         { status: 400 }
       );
@@ -40,54 +40,62 @@ export async function POST(request: NextRequest) {
       request.headers.get("origin") ||
       `${request.nextUrl.protocol}//${request.nextUrl.host}`;
 
+    const modelName = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
     const apiKey = process.env.GEMINI_API_KEY?.trim();
+
     if (!apiKey) {
-      const ticket = buildDeterministicTicket(
-        trace,
-        origin,
-        "GEMINI_API_KEY not configured — used deterministic escalation template."
+      return NextResponse.json(
+        buildDeterministicTicket(
+          trace,
+          origin,
+          "GEMINI_API_KEY not configured — used deterministic escalation template."
+        ),
+        { status: 200 }
       );
-      return NextResponse.json(ticket, { status: 200 });
     }
 
-    const failingStage = trace.stages.find((s) => s.status === "failed") ?? null;
+    const failingStage =
+      trace.stages.find((s) => s.id === trace.failingStageId) ??
+      trace.stages.find((s) => s.status === "failed") ??
+      null;
+
     if (!failingStage) {
-      const ticket = buildDeterministicTicket(
-        trace,
-        origin,
-        "Trace is healthy (no failing stage to escalate)."
+      return NextResponse.json(
+        buildDeterministicTicket(
+          trace,
+          origin,
+          "Trace is healthy (no failing stage to escalate)."
+        ),
+        { status: 200 }
       );
-      return NextResponse.json(ticket, { status: 200 });
     }
 
-    const prompt = `You are a Staff Technical Product Manager at an Indian headless D2C apparel brand. Generate a crisp, evidence-backed Partner Escalation Ticket in STRICT JSON format (no markdown fences, no prose outside JSON).
+    const failingDiffs = trace.tableDiffs.filter((d) => d.verdict === "mismatch");
+    const prompt = `You are a Staff Technical Product Manager at an Indian headless D2C men's essentials brand. Generate a concise, evidence-backed partner escalation ticket in STRICT JSON (no markdown fences).
 
-Trace Summary:
-- Scenario: ${trace.scenarioTitle} (${trace.scenarioId})
+Incident Context:
+- Title/Scenario: ${trace.scenarioTitle} (${trace.scenarioId})
 - Order ID: ${trace.orderId}
-- Amount INR: ₹${trace.amountInr}
+- Amount: ₹${trace.amountInr}
+- Affected: ${trace.affectedLabel}
 - Severity: ${trace.severity}
-- Estimated Affected Orders: ${trace.estimatedAffectedOrders}
-- Revenue at Risk INR: ₹${trace.revenueAtRiskInr}
-- Failing Stage: ${failingStage.name} (${failingStage.httpStatus} ${failingStage.httpStatusText})
-- Failing Owner: ${failingStage.owner}
-- Error Code: ${failingStage.errorCode ?? "UNKNOWN"}
-- Field Diffs: ${JSON.stringify(failingStage.diffs)}
+- Owning Partner: ${trace.failingOwner ?? failingStage.owner}
+- Plain-English Summary: ${trace.plainEnglishSummary}
+- Failing Diffs: ${JSON.stringify(failingDiffs)}
 
 Return ONLY valid JSON with these exact keys:
 {
-  "assignTo": "string",
-  "ccTeams": ["string"],
   "title": "string",
-  "businessImpact": "string (mention INR ₹ revenue at risk and affected orders)",
-  "rootCauseSummary": "string (2-3 crisp sentences citing exact failing field)",
-  "stepsToReproduce": ["string", "string", "string"],
-  "mitigationPlan": ["string", "string", "string"],
-  "rollbackPlan": "string"
+  "owningPartner": "string",
+  "ccTeams": ["string"],
+  "rootCause": "string",
+  "businessImpact": "string (cite ₹ amount and SQL count)",
+  "actionItems": ["string", "string", "string"],
+  "acceptanceCriteria": ["string", "string", "string"]
 }`;
 
     const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -103,12 +111,14 @@ Return ONLY valid JSON with these exact keys:
     );
 
     if (!geminiRes.ok) {
-      const ticket = buildDeterministicTicket(
-        trace,
-        origin,
-        `Gemini API returned HTTP ${geminiRes.status} — fell back to deterministic generator.`
+      return NextResponse.json(
+        buildDeterministicTicket(
+          trace,
+          origin,
+          `Gemini API (${modelName}) returned HTTP ${geminiRes.status} — used deterministic fallback.`
+        ),
+        { status: 200 }
       );
-      return NextResponse.json(ticket, { status: 200 });
     }
 
     const geminiJson = (await geminiRes.json()) as {
@@ -119,53 +129,50 @@ Return ONLY valid JSON with these exact keys:
 
     const rawText = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!rawText) {
-      const ticket = buildDeterministicTicket(
-        trace,
-        origin,
-        "Gemini returned empty content — fell back to deterministic generator."
+      return NextResponse.json(
+        buildDeterministicTicket(
+          trace,
+          origin,
+          `Gemini (${modelName}) returned empty content — used deterministic fallback.`
+        ),
+        { status: 200 }
       );
-      return NextResponse.json(ticket, { status: 200 });
     }
 
-    const parsed = JSON.parse(rawText) as GeminiJsonDraft;
+    const parsed = JSON.parse(rawText) as GeminiDraft;
     const fallback = buildDeterministicTicket(trace, origin);
     const curlCommand = buildCurlCommand(trace, origin);
 
-    const mergedBase: Omit<EscalationTicket, "markdown"> = {
+    const base: Omit<EscalationTicket, "markdown"> = {
       ticketId: fallback.ticketId,
       generatedAt: new Date().toISOString(),
-      generatorSource: "gemini-2.5-flash",
-      assignTo: parsed.assignTo || fallback.assignTo,
+      generatorSource: modelName,
+      title: parsed.title || fallback.title,
+      severity: trace.severity,
+      owningPartner: parsed.owningPartner || fallback.owningPartner,
       ccTeams:
         Array.isArray(parsed.ccTeams) && parsed.ccTeams.length > 0
           ? parsed.ccTeams
           : fallback.ccTeams,
-      severity: trace.severity,
-      title: parsed.title || fallback.title,
+      rootCause: parsed.rootCause || fallback.rootCause,
       businessImpact: parsed.businessImpact || fallback.businessImpact,
-      rootCauseSummary: parsed.rootCauseSummary || fallback.rootCauseSummary,
-      payloadEvidence: {
-        stageName: failingStage.name,
-        httpStatus: `${failingStage.httpStatus} ${failingStage.httpStatusText}`,
-        endpoint: failingStage.endpoint,
-        failingFields: failingStage.diffs,
-      },
-      stepsToReproduce:
-        Array.isArray(parsed.stepsToReproduce) && parsed.stepsToReproduce.length > 0
-          ? parsed.stepsToReproduce
-          : fallback.stepsToReproduce,
+      actionItems:
+        Array.isArray(parsed.actionItems) && parsed.actionItems.length > 0
+          ? parsed.actionItems
+          : fallback.actionItems,
+      acceptanceCriteria:
+        Array.isArray(parsed.acceptanceCriteria) &&
+        parsed.acceptanceCriteria.length > 0
+          ? parsed.acceptanceCriteria
+          : fallback.acceptanceCriteria,
+      attachedEvidence: fallback.attachedEvidence,
       curlCommand,
-      mitigationPlan:
-        Array.isArray(parsed.mitigationPlan) && parsed.mitigationPlan.length > 0
-          ? parsed.mitigationPlan
-          : fallback.mitigationPlan,
-      rollbackPlan: parsed.rollbackPlan || fallback.rollbackPlan,
     };
 
     return NextResponse.json(
       {
-        ...mergedBase,
-        markdown: serializeTicketMarkdown(mergedBase),
+        ...base,
+        markdown: serializeTicketMarkdown(base),
       },
       { status: 200 }
     );
@@ -173,7 +180,10 @@ Return ONLY valid JSON with these exact keys:
     return NextResponse.json(
       {
         error: "ESCALATION_ERROR",
-        message: err instanceof Error ? err.message : "Failed to generate escalation ticket.",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Failed to generate escalation ticket.",
       },
       { status: 500 }
     );

@@ -1,9 +1,10 @@
 import crypto from "crypto";
-import { SCENARIO_MAP, VALID_WMS_SKUS } from "./scenarios";
+import { SCENARIO_MAP } from "./scenarios";
 import type {
-  FieldDiff,
+  FieldDiffRow,
   PipelineStageResult,
   PipelineTrace,
+  ReplayExecutionLog,
   ScenarioId,
   StageId,
 } from "./types";
@@ -15,12 +16,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function deterministicJitter(base: number, seed: string): number {
+function jitter(base: number, seed: string): number {
   let hash = 0;
   for (let i = 0; i < seed.length; i++) {
     hash = (hash * 31 + seed.charCodeAt(i)) % 1000;
   }
-  return base + (hash % 18);
+  return base + (hash % 17);
 }
 
 export function runPipelineTrace(
@@ -31,12 +32,11 @@ export function runPipelineTrace(
 ): PipelineTrace {
   const scenario = SCENARIO_MAP[scenarioId];
   const executedAt = staticSeed?.executedAt ?? new Date().toISOString();
-  const traceId = staticSeed?.traceId ?? `trc_${crypto.randomBytes(5).toString("hex")}`;
+  const traceId = staticSeed?.traceId ?? `trc_${crypto.randomBytes(4).toString("hex")}`;
 
-  // Determine which stage receives customPayload (defaults to failing stage for clean Postman ergonomics)
   const effectiveTargetStage: StageId | null =
     customPayload && isRecord(customPayload)
-      ? targetStageId ?? scenario.failingStageId ?? "wms"
+      ? targetStageId ?? scenario.primaryEditStageId
       : null;
 
   const payloads: Record<StageId, Record<string, unknown>> = {
@@ -48,6 +48,10 @@ export function runPipelineTrace(
       effectiveTargetStage === "payment" && customPayload
         ? customPayload
         : structuredClone(scenario.defaultPayloads.payment),
+    middleware:
+      effectiveTargetStage === "middleware" && customPayload
+        ? customPayload
+        : structuredClone(scenario.defaultPayloads.middleware),
     wms:
       effectiveTargetStage === "wms" && customPayload
         ? customPayload
@@ -58,83 +62,87 @@ export function runPipelineTrace(
         : structuredClone(scenario.defaultPayloads.ga4),
   };
 
-  // --- Stage 1: Storefront Checkout ---
-  const sfBody = payloads.storefront;
-  const sfDiffs: FieldDiff[] = [];
-  if (typeof sfBody.order_id !== "string" || sfBody.order_id.trim().length < 5) {
-    sfDiffs.push({
-      fieldPath: "order_id",
-      expected: scenario.orderId,
-      received: typeof sfBody.order_id === "string" ? sfBody.order_id : null,
-      reason: "Order ID must be a non-empty string.",
-    });
-  }
-  if (sfBody.currency !== "INR") {
-    sfDiffs.push({
-      fieldPath: "currency",
-      expected: "INR",
-      received: typeof sfBody.currency === "string" ? sfBody.currency : null,
-      reason: "Headless Indian D2C checkout requires ISO currency code INR.",
-    });
-  }
-  if (typeof sfBody.subtotal !== "number" || sfBody.subtotal <= 0) {
-    sfDiffs.push({
-      fieldPath: "subtotal",
-      expected: scenario.amountInr,
-      received:
-        typeof sfBody.subtotal === "number" || typeof sfBody.subtotal === "string"
-          ? sfBody.subtotal
-          : null,
-      reason: "Subtotal must be a positive numeric amount in INR.",
-    });
+  // Scenario-specific cross-stage propagation when user replays a fix cleanly
+  const mwPayload = payloads.middleware;
+  const wmsPayload = payloads.wms;
+  const ga4Payload = payloads.ga4;
+
+  // --- Evaluate Scenario 1: WMS SKU Reject (422) ---
+  let wmsScenarioSkuMismatch = false;
+  let wmsScenarioRetryOff = false;
+  if (scenarioId === "wms-sku-mismatch") {
+    const activeSku =
+      effectiveTargetStage === "wms"
+        ? String(wmsPayload.sku ?? "")
+        : String(mwPayload.sku ?? wmsPayload.sku ?? "");
+    wmsScenarioSkuMismatch = activeSku !== "TEE-SUP-M";
+    wmsScenarioRetryOff =
+      effectiveTargetStage === "wms"
+        ? wmsScenarioSkuMismatch
+        : mwPayload.retry_on_422 !== true;
   }
 
-  const sfLatency = deterministicJitter(44, `${traceId}-sf`);
-  const sfPassed = sfDiffs.length === 0;
+  // --- Evaluate Scenario 2: GA4 Revenue Drop (400) ---
+  let ga4ValueInvalid = false;
+  let ga4CurrencyMissing = false;
+  if (scenarioId === "ga4-revenue-drop") {
+    const val = ga4Payload.value;
+    ga4ValueInvalid = typeof val !== "number" || Math.abs(val - 549) > 1;
+    ga4CurrencyMissing = ga4Payload.currency !== "INR";
+  }
+
+  // --- Evaluate Scenario 3: Stock Oversell (409) ---
+  let oversellNoReservation = false;
+  let oversellBadSyncMode = false;
+  let oversellNoRefund = false;
+  if (scenarioId === "stock-oversell-409") {
+    const resId = mwPayload.reservation_id;
+    oversellNoReservation = typeof resId !== "string" || resId.trim().length < 4;
+    oversellBadSyncMode = mwPayload.sync_mode !== "event_webhook";
+    oversellNoRefund = mwPayload.refund_event_sent !== true;
+  }
+
+  // --- Stage 1: Storefront ---
+  const sfBody = payloads.storefront;
+  const sfWarn = scenarioId === "stock-oversell-409" && (oversellNoReservation || oversellBadSyncMode);
+  const sfLatency = jitter(38, `${traceId}-sf`);
   const stage1: PipelineStageResult = {
     id: "storefront",
     order: 1,
-    name: "Storefront Checkout",
+    name: "Storefront",
     shortName: "Storefront",
-    service: "Next.js Headless Storefront",
+    service: "Headless Storefront",
     owner: "Storefront Engineering",
     endpoint: "/api/pipeline/run?stage=storefront",
     method: "POST",
-    status: sfPassed ? "passed" : "failed",
-    httpStatus: sfPassed ? 200 : 400,
-    httpStatusText: sfPassed ? "OK" : "Bad Request",
+    status: sfWarn ? "warning" : "passed",
+    httpStatus: 200,
+    httpStatusText: "OK",
+    pillLabel: sfWarn ? "WARN" : "200 OK",
     latencyMs: sfLatency,
+    stageExplanation: sfWarn
+      ? "Stale 15-minute stock cache showed 1 unit available for SHR-TRN-L after the marketplace had already sold it."
+      : `Checkout submitted cleanly for ${scenario.orderId} (₹${scenario.amountInr.toLocaleString("en-IN")}).`,
     requestHeaders: {
       "content-type": "application/json",
       "x-orderpulse-trace-id": traceId,
-      "x-storefront-channel": "web_headless_in",
     },
     requestBody: sfBody,
     responseHeaders: {
       "content-type": "application/json",
-      "x-edge-region": "bom1 (Mumbai)",
+      "x-edge-region": "bom1",
     },
-    responseBody: sfPassed
-      ? {
-          status: "checkout_submitted",
-          order_id: sfBody.order_id,
-          cart_locked: true,
-          next_stage: "payment.captured",
-        }
-      : {
-          error: "INVALID_CHECKOUT_PAYLOAD",
-          message: "Storefront checkout payload failed schema checks.",
-          diffs: sfDiffs,
-        },
+    responseBody: {
+      status: sfWarn ? "submitted_stale_cache" : "checkout_submitted",
+      order_id: scenario.orderId,
+      sku: sfBody.sku,
+      cache_age_sec: sfWarn ? 840 : 0,
+    },
     expectedSchema: scenario.expectedSchemas.storefront,
-    diffs: sfDiffs,
-    summary: sfPassed
-      ? `Cart converted and checkout submitted for ${scenario.orderId} (${scenario.city}).`
-      : "Checkout payload rejected before payment capture.",
-    errorCode: sfPassed ? undefined : "INVALID_CHECKOUT_PAYLOAD",
+    diffs: [],
   };
 
-  // --- Stage 2: Payment Partner Webhook (Real HMAC-SHA256) ---
+  // --- Stage 2: Payment (Real HMAC-SHA256) ---
   const payBody = payloads.payment;
   const rawPayBody = JSON.stringify(payBody);
   const computedHmac = crypto
@@ -148,345 +156,386 @@ export function runPipelineTrace(
       "hex"
     )
   );
-
-  const payDiffs: FieldDiff[] = [];
-  const paymentObj = isRecord(payBody.payload) && isRecord(payBody.payload.payment)
-    ? payBody.payload.payment
-    : null;
-  if (payBody.event !== "payment.captured") {
-    payDiffs.push({
-      fieldPath: "event",
-      expected: "payment.captured",
-      received: typeof payBody.event === "string" ? payBody.event : null,
-      reason: "Middleware only triggers fulfillment on captured payments.",
-    });
-  }
-  if (!paymentObj || paymentObj.currency !== "INR") {
-    payDiffs.push({
-      fieldPath: "payload.payment.currency",
-      expected: "INR",
-      received: typeof paymentObj?.currency === "string" ? paymentObj.currency : null,
-      reason: "Payment currency must be INR.",
-    });
-  }
-  if (!paymentObj || typeof paymentObj.amount !== "number" || paymentObj.amount <= 0) {
-    payDiffs.push({
-      fieldPath: "payload.payment.amount",
-      expected: scenario.amountInr * 100,
-      received:
-        typeof paymentObj?.amount === "number" || typeof paymentObj?.amount === "string"
-          ? paymentObj.amount
-          : null,
-      reason: "Gateway webhook expects numeric amount in paise.",
-    });
-  }
-
-  const payLatency = deterministicJitter(88, `${traceId}-pay`);
-  const payPassed = signatureValid && payDiffs.length === 0;
+  const payLatency = jitter(74, `${traceId}-pay`);
   const stage2: PipelineStageResult = {
     id: "payment",
     order: 2,
-    name: "Payment Partner Webhook",
-    shortName: "Payment Webhook",
-    service: "Razorpay UPI / Card Webhook",
-    owner: "Payments & Recon Team",
+    name: "Payment",
+    shortName: "Payment",
+    service: "Razorpay UPI Webhook",
+    owner: "Payments & Recon",
     endpoint: "/api/pipeline/run?stage=payment",
     method: "POST",
-    status: payPassed ? "passed" : "failed",
-    httpStatus: payPassed ? 200 : 401,
-    httpStatusText: payPassed ? "OK" : "Unauthorized",
+    status: signatureValid ? "passed" : "failed",
+    httpStatus: signatureValid ? 200 : 401,
+    httpStatusText: signatureValid ? "OK" : "Unauthorized",
+    pillLabel: signatureValid ? "200 OK" : "401 ERR",
     latencyMs: payLatency,
+    stageExplanation: signatureValid
+      ? `HMAC-SHA256 signature verified; ₹${scenario.amountInr.toLocaleString("en-IN")} UPI payment captured.`
+      : "Webhook HMAC signature check failed.",
     requestHeaders: {
       "content-type": "application/json",
-      "x-orderpulse-trace-id": traceId,
-      "x-razorpay-event-id": `evt_${traceId.slice(4, 14)}`,
       "x-razorpay-signature": computedHmac,
+      "x-orderpulse-trace-id": traceId,
     },
     requestBody: payBody,
     responseHeaders: {
       "content-type": "application/json",
       "x-hmac-verified": String(signatureValid),
     },
-    responseBody: payPassed
-      ? {
-          status: "verified_and_captured",
-          hmac_algorithm: "HMAC-SHA256",
-          signature_verified: true,
-          order_id: paymentObj?.order_id ?? scenario.orderId,
-          amount_paise: paymentObj?.amount ?? scenario.amountInr * 100,
-          method: paymentObj?.method ?? "upi",
-          dedupe_ok: true,
-        }
-      : {
-          error: "WEBHOOK_VERIFICATION_FAILED",
-          message: "Payment webhook signature or payload validation failed.",
-          diffs: payDiffs,
-        },
+    responseBody: {
+      status: signatureValid ? "captured_and_verified" : "signature_rejected",
+      hmac_algorithm: "HMAC-SHA256",
+      signature_verified: signatureValid,
+      order_id: scenario.orderId,
+      amount_paise: scenario.amountInr * 100,
+    },
     expectedSchema: scenario.expectedSchemas.payment,
-    diffs: payDiffs,
-    summary: payPassed
-      ? `HMAC-SHA256 signature verified; ₹${scenario.amountInr.toLocaleString("en-IN")} UPI capture confirmed.`
-      : "Webhook rejected due to signature or schema error.",
-    errorCode: payPassed ? undefined : "WEBHOOK_VERIFICATION_FAILED",
+    diffs: [],
   };
 
-  // --- Stage 3: WMS Order Sync ---
-  const wmsBody = payloads.wms;
-  const wmsDiffs: FieldDiff[] = [];
-  let wmsHttpStatus = 200;
-  let wmsHttpStatusText = "OK";
-  let wmsErrorCode: string | undefined;
+  // --- Stage 3: Middleware ---
+  let mwStatus: PipelineStageResult["status"] = "passed";
+  let mwHttp = 200;
+  let mwHttpText = "OK";
+  let mwPill = "200 OK";
+  let mwExplanation = `Order ${scenario.orderId} normalized and routed cleanly to WMS and GA4.`;
+  const mwDiffs: FieldDiffRow[] = [];
 
-  const isExchange =
-    wmsBody.flow_type === "size_exchange" ||
-    typeof wmsBody.exchange_id === "string";
-
-  if (isExchange) {
-    const idemKey = wmsBody.idempotency_key;
-    if (typeof idemKey !== "string" || idemKey.trim().length < 8) {
-      wmsHttpStatus = 409;
-      wmsHttpStatusText = "Conflict";
-      wmsErrorCode = "INVENTORY_LOCK_CONFLICT";
-      wmsDiffs.push({
-        fieldPath: "idempotency_key",
-        expected: `idem_${String(wmsBody.exchange_id || "EXG-2026-44108")}_v1`,
-        received: typeof idemKey === "string" ? idemKey : null,
-        reason:
-          "Duplicate size-exchange dispatch lacked an idempotency_key (>= 8 chars), causing WMS to conflict on the existing inventory lock.",
-      });
-    }
-  }
-
-  const wmsItems = Array.isArray(wmsBody.items) ? wmsBody.items : [];
-  if (wmsItems.length === 0) {
-    wmsHttpStatus = 422;
-    wmsHttpStatusText = "Unprocessable Entity";
-    wmsErrorCode = "MISSING_ORDER_ITEMS";
-    wmsDiffs.push({
-      fieldPath: "items",
-      expected: "non-empty items array (e.g. DM-BOXER-BLK-L)",
-      received: "[]",
-      reason: "WMS allocation payload must include at least one line item.",
-    });
-  } else {
-    wmsItems.forEach((rawItem, idx) => {
-      if (!isRecord(rawItem)) return;
-      const sku = rawItem.sku_code;
-      if (typeof sku !== "string" || !VALID_WMS_SKUS.has(sku)) {
-        const suggestion =
-          typeof sku === "string" && sku.endsWith("-LARGE")
-            ? sku.replace(/-LARGE$/, "-L")
-            : typeof sku === "string" && sku.endsWith("-MEDIUM")
-              ? sku.replace(/-MEDIUM$/, "-M")
-              : "DM-BOXER-BLK-L";
-        wmsHttpStatus = 422;
-        wmsHttpStatusText = "Unprocessable Entity";
-        wmsErrorCode = "UNPROCESSABLE_ENTITY";
-        wmsDiffs.push({
-          fieldPath: `items[${idx}].sku_code`,
-          expected: suggestion,
-          received:
-            typeof sku === "string" || typeof sku === "number" ? sku : null,
-          reason:
-            "SKU code does not match the WMS master catalog format (expected compact size token: M / L / XL).",
-        });
+  if (scenarioId === "wms-sku-mismatch" && (wmsScenarioSkuMismatch || wmsScenarioRetryOff)) {
+    mwStatus = "failed";
+    mwHttp = 422;
+    mwHttpText = "Mapping Error";
+    mwPill = "422 ERR";
+    mwExplanation = wmsScenarioSkuMismatch
+      ? "Mapped TEE-SUP-M to retired WMS SKU TEE-SUP-M-OLD and suppressed retries (retry_on_422: false)."
+      : "SKU fixed, but retry_on_422 is still false — enable auto-retry so rejected payloads recover safely.";
+    mwDiffs.push(
+      {
+        fieldPath: "sku",
+        sent: String(mwPayload.sku ?? ""),
+        expected: "TEE-SUP-M",
+        verdict: wmsScenarioSkuMismatch ? "mismatch" : "match",
+        reason: "Retired SKU suffix -OLD is rejected by WMS master catalog.",
+      },
+      {
+        fieldPath: "retry_on_422",
+        sent: typeof mwPayload.retry_on_422 === "boolean" ? mwPayload.retry_on_422 : null,
+        expected: true,
+        verdict: wmsScenarioRetryOff ? "mismatch" : "match",
+        reason: "422 errors logged as warnings without retry/DLQ recovery.",
       }
-    });
+    );
+  } else if (scenarioId === "ga4-revenue-drop" && (ga4ValueInvalid || ga4CurrencyMissing)) {
+    mwStatus = "warning";
+    mwHttp = 200;
+    mwHttpText = "OK (Warn)";
+    mwPill = "WARN";
+    mwExplanation =
+      "Double unit conversion divided rupee amount by 100 (5.49 instead of 549.00) and stripped currency: INR before sending to GA4.";
+  } else if (
+    scenarioId === "stock-oversell-409" &&
+    (oversellNoReservation || oversellBadSyncMode || oversellNoRefund)
+  ) {
+    mwStatus = "failed";
+    mwHttp = 409;
+    mwHttpText = "Conflict";
+    mwPill = "409 ERR";
+    mwExplanation =
+      "Dispatched without a checkout reservation_id on a 15-minute polling sync lag, allowing web and marketplace to sell the last unit.";
+    mwDiffs.push(
+      {
+        fieldPath: "reservation_id",
+        sent: typeof mwPayload.reservation_id === "string" ? mwPayload.reservation_id : null,
+        expected: "RSV-9917",
+        verdict: oversellNoReservation ? "mismatch" : "match",
+        reason: "Missing checkout lock allowed concurrent marketplace sale.",
+      },
+      {
+        fieldPath: "sync_mode",
+        sent: typeof mwPayload.sync_mode === "string" ? mwPayload.sync_mode : null,
+        expected: "event_webhook",
+        verdict: oversellBadSyncMode ? "mismatch" : "match",
+        reason: "15-minute polling lag causes oversells on last-unit SKUs.",
+      },
+      {
+        fieldPath: "refund_event_sent",
+        sent:
+          typeof mwPayload.refund_event_sent === "boolean"
+            ? mwPayload.refund_event_sent
+            : null,
+        expected: true,
+        verdict: oversellNoRefund ? "mismatch" : "match",
+        reason: "GA4 refund event must fire when an oversold order cancels.",
+      }
+    );
   }
 
-  const wmsLatency = deterministicJitter(wmsDiffs.length ? 214 : 118, `${traceId}-wms`);
-  const wmsPassed = wmsDiffs.length === 0;
+  const mwLatency = jitter(mwStatus === "failed" ? 96 : 52, `${traceId}-mw`);
   const stage3: PipelineStageResult = {
-    id: "wms",
+    id: "middleware",
     order: 3,
-    name: "WMS Order Sync",
-    shortName: "WMS Sync",
-    service: "Warehouse Management System API",
-    owner: isExchange
-      ? "Commerce Middleware Engineering Team"
-      : "WMS Partner & Catalog Middleware Team",
-    endpoint: "/api/pipeline/run?stage=wms",
+    name: "Middleware",
+    shortName: "Middleware",
+    service: "Commerce Middleware",
+    owner: scenario.failingOwner ?? "Middleware Engineering",
+    endpoint: "/api/pipeline/run?stage=middleware",
     method: "POST",
-    status: wmsPassed ? "passed" : "failed",
-    httpStatus: wmsPassed ? 200 : wmsHttpStatus,
-    httpStatusText: wmsPassed ? "OK" : wmsHttpStatusText,
-    latencyMs: wmsLatency,
+    status: mwStatus,
+    httpStatus: mwHttp,
+    httpStatusText: mwHttpText,
+    pillLabel: mwPill,
+    latencyMs: mwLatency,
+    stageExplanation: mwExplanation,
     requestHeaders: {
       "content-type": "application/json",
       "x-orderpulse-trace-id": traceId,
-      "x-wms-tenant": "d2c-india-prod",
-      ...(typeof wmsBody.idempotency_key === "string" &&
-      wmsBody.idempotency_key.trim().length > 0
-        ? { "idempotency-key": wmsBody.idempotency_key.trim() }
-        : { "idempotency-key": "<missing>" }),
+      "x-idempotency-key": `idem_${scenario.orderId}_v1`,
     },
-    requestBody: wmsBody,
+    requestBody: mwPayload,
     responseHeaders: {
       "content-type": "application/json",
-      "x-wms-node": String(wmsBody.warehouse_code ?? "BLR-WH-02"),
+      "x-mw-transform": mwStatus === "passed" ? "ok" : "drift_detected",
     },
-    responseBody: wmsPassed
-      ? {
-          status: "allocated_for_dispatch",
-          order_id: wmsBody.order_id ?? scenario.orderId,
-          allocated_warehouse: wmsBody.warehouse_code ?? "BLR-WH-02",
-          awb_reserved: `DLV-992841${String(scenario.amountInr).slice(-4)}`,
-          inventory_lock_status: isExchange ? "deduplicated_confirmed" : "committed",
-          refund_guard: isExchange ? "held_no_premature_refund" : "not_applicable",
-          line_items_verified: wmsItems.length,
-        }
-      : wmsHttpStatus === 409
+    responseBody: {
+      status: mwStatus === "passed" ? "transformed_and_routed" : "contract_drift",
+      order_id: scenario.orderId,
+      ...(mwDiffs.length > 0 ? { diffs: mwDiffs } : {}),
+    },
+    expectedSchema: scenario.expectedSchemas.middleware,
+    diffs: mwDiffs,
+    suggestedFixPayload: scenario.suggestedFixes.middleware,
+    errorCode: mwStatus === "failed" ? "MIDDLEWARE_CONTRACT_ERROR" : undefined,
+  };
+
+  // --- Stage 4: WMS ---
+  let wmsStatus: PipelineStageResult["status"] = "passed";
+  let wmsHttp = 200;
+  let wmsHttpText = "OK";
+  let wmsPill = "200 OK";
+  let wmsExplanation = `Inventory allocated and dispatch AWB queued for ${scenario.orderId}.`;
+  const wmsDiffs: FieldDiffRow[] = [];
+
+  if (scenarioId === "wms-sku-mismatch" && wmsScenarioSkuMismatch) {
+    wmsStatus = "failed";
+    wmsHttp = 422;
+    wmsHttpText = "Unprocessable Entity";
+    wmsPill = "422 ERR";
+    wmsExplanation = `WMS rejected retired SKU ${String(mwPayload.sku ?? wmsPayload.sku ?? "TEE-SUP-M-OLD")} with HTTP 422. 38 paid orders remain unshipped.`;
+    wmsDiffs.push({
+      fieldPath: "sku",
+      sent: String(effectiveTargetStage === "wms" ? wmsPayload.sku : mwPayload.sku ?? "TEE-SUP-M-OLD"),
+      expected: "TEE-SUP-M",
+      verdict: "mismatch",
+      reason: "Retired SKU code not found in active WMS warehouse catalog.",
+    });
+  } else if (scenarioId === "stock-oversell-409" && (oversellNoReservation || oversellBadSyncMode)) {
+    wmsStatus = "failed";
+    wmsHttp = 409;
+    wmsHttpText = "Conflict";
+    wmsPill = "409 ERR";
+    wmsExplanation = "0 units on hand for SHR-TRN-L. Marketplace order won the last unit 4 minutes earlier — unfulfillable conflict (409).";
+    wmsDiffs.push({
+      fieldPath: "reservation_id",
+      sent: typeof mwPayload.reservation_id === "string" ? mwPayload.reservation_id : null,
+      expected: "RSV-9917",
+      verdict: oversellNoReservation ? "mismatch" : "match",
+      reason: "No valid reservation lock existed when WMS attempted allocation.",
+    });
+  }
+
+  const wmsLatency = jitter(wmsStatus === "failed" ? 212 : 108, `${traceId}-wms`);
+  const stage4: PipelineStageResult = {
+    id: "wms",
+    order: 4,
+    name: "WMS",
+    shortName: "WMS",
+    service: "Warehouse Mgmt API",
+    owner: "WMS Partner",
+    endpoint: "/api/pipeline/run?stage=wms",
+    method: "POST",
+    status: wmsStatus,
+    httpStatus: wmsHttp,
+    httpStatusText: wmsHttpText,
+    pillLabel: wmsPill,
+    latencyMs: wmsLatency,
+    stageExplanation: wmsExplanation,
+    requestHeaders: {
+      "content-type": "application/json",
+      "x-orderpulse-trace-id": traceId,
+      "x-wms-warehouse": String(wmsPayload.warehouse_code ?? "BLR-WH-02"),
+    },
+    requestBody: wmsPayload,
+    responseHeaders: {
+      "content-type": "application/json",
+      "x-wms-status": String(wmsHttp),
+    },
+    responseBody:
+      wmsStatus === "passed"
         ? {
-            error: "INVENTORY_LOCK_CONFLICT",
-            code: 409,
-            message: `Active inventory lock already exists for exchange_id '${String(wmsBody.exchange_id)}'. Retry rejected without idempotency_key.`,
-            risk_alert: "Premature auto-refund webhook armed if lock expires in 300s.",
-            diffs: wmsDiffs,
+            status: "allocated_for_dispatch",
+            order_id: scenario.orderId,
+            sku: scenarioId === "wms-sku-mismatch" ? "TEE-SUP-M" : wmsPayload.sku,
+            awb_reserved: `DLV-${scenario.orderId.slice(-4)}991`,
+            retry_policy: "enabled",
           }
         : {
-            error: "UNPROCESSABLE_ENTITY",
-            code: 422,
-            message:
-              "One or more SKU codes failed WMS master catalog validation. Order routed to dead-letter queue.",
-            dead_letter_queue: "dlq.wms.orders.prod",
+            error: wmsHttp === 409 ? "STOCK_OVERSELL_CONFLICT" : "UNPROCESSABLE_ENTITY",
+            code: wmsHttp,
+            order_id: scenario.orderId,
+            message: wmsExplanation,
             diffs: wmsDiffs,
           },
     expectedSchema: scenario.expectedSchemas.wms,
     diffs: wmsDiffs,
     suggestedFixPayload: scenario.suggestedFixes.wms,
-    summary: wmsPassed
-      ? isExchange
-        ? "Exchange lock deduplicated cleanly via idempotency_key; premature refund prevented."
-        : `Inventory allocated at ${String(wmsBody.warehouse_code ?? "BLR-WH-02")} and AWB reserved.`
-      : wmsHttpStatus === 409
-        ? "409 Conflict: duplicate exchange_id sent without idempotency_key."
-        : "422 Rejected: unmapped SKU suffix blocked warehouse allocation.",
-    errorCode: wmsPassed ? undefined : wmsErrorCode,
+    errorCode: wmsStatus === "failed" ? (wmsHttp === 409 ? "STOCK_OVERSELL_CONFLICT" : "UNPROCESSABLE_ENTITY") : undefined,
   };
 
-  // --- Stage 4: GA4 & GTM Event Collector ---
-  const ga4Body = payloads.ga4;
-  const ga4Diffs: FieldDiff[] = [];
-  const ecom = isRecord(ga4Body.ecommerce) ? ga4Body.ecommerce : null;
+  // --- Stage 5: GA4 ---
+  let ga4Status: PipelineStageResult["status"] = "passed";
+  let ga4Http = 200;
+  let ga4HttpText = "OK";
+  let ga4Pill = "200 OK";
+  let ga4Explanation = `GA4 purchase attributed cleanly (₹${scenario.amountInr.toLocaleString("en-IN")} INR) with transaction_id ${scenario.orderId}.`;
+  const ga4Diffs: FieldDiffRow[] = [];
 
-  if (ga4Body.event !== "purchase") {
-    ga4Diffs.push({
-      fieldPath: "event",
-      expected: "purchase",
-      received: typeof ga4Body.event === "string" ? ga4Body.event : null,
-      reason: "Conversion collector requires event name 'purchase'.",
-    });
-  }
-
-  if (!ecom) {
-    ga4Diffs.push({
-      fieldPath: "ecommerce",
-      expected: "object with transaction_id, numeric value, and currency INR",
-      received: null,
-      reason: "GA4 purchase event must include the ecommerce object.",
-    });
-  } else {
-    if (
-      typeof ecom.transaction_id !== "string" ||
-      ecom.transaction_id.trim().length < 4
-    ) {
-      ga4Diffs.push({
-        fieldPath: "ecommerce.transaction_id",
-        expected: scenario.orderId,
-        received:
-          typeof ecom.transaction_id === "string" ? ecom.transaction_id : null,
-        reason:
-          "Missing transaction_id causes GA4 to drop or fail deduplication on purchase events.",
-      });
-    }
-
-    if (
-      typeof ecom.value !== "number" ||
-      !Number.isFinite(ecom.value) ||
-      ecom.value <= 0
-    ) {
-      ga4Diffs.push({
-        fieldPath: "ecommerce.value",
-        expected: scenario.amountInr,
-        received:
-          typeof ecom.value === "string" || typeof ecom.value === "number"
-            ? ecom.value
+  if (scenarioId === "wms-sku-mismatch" && (wmsScenarioSkuMismatch || wmsScenarioRetryOff)) {
+    ga4Status = "warning";
+    ga4Http = 200;
+    ga4HttpText = "OK (Warn)";
+    ga4Pill = "WARN";
+    ga4Explanation =
+      "GA4 still counted ₹1,148 purchase revenue even though the order was rejected by WMS (422) and cannot ship yet.";
+  } else if (scenarioId === "ga4-revenue-drop" && (ga4ValueInvalid || ga4CurrencyMissing)) {
+    ga4Status = "failed";
+    ga4Http = 400;
+    ga4HttpText = "Schema Error";
+    ga4Pill = "400 ERR";
+    ga4Explanation =
+      "GA4 rejected or undercounted purchase: received value 5.49 (expected 549) and currency null (expected INR).";
+    ga4Diffs.push(
+      {
+        fieldPath: "value",
+        sent:
+          typeof ga4Payload.value === "number" || typeof ga4Payload.value === "string"
+            ? ga4Payload.value
             : null,
-        reason:
-          "GA4 Measurement Protocol requires a numeric float/integer value without currency symbol or commas.",
-      });
-    }
-
-    if (ecom.currency !== "INR") {
-      ga4Diffs.push({
-        fieldPath: "ecommerce.currency",
+        expected: 549,
+        verdict: ga4ValueInvalid ? "mismatch" : "match",
+        reason: "Middleware double-divided rupees by 100, reporting ₹5.49 instead of ₹549.",
+      },
+      {
+        fieldPath: "currency",
+        sent: typeof ga4Payload.currency === "string" ? ga4Payload.currency : null,
         expected: "INR",
-        received: typeof ecom.currency === "string" ? ecom.currency : null,
-        reason: "GA4 currency must be a valid 3-letter ISO 4217 code (INR).",
-      });
-    }
+        verdict: ga4CurrencyMissing ? "mismatch" : "match",
+        reason: "Missing ISO 4217 currency code causes GA4 schema/ROAS drops.",
+      }
+    );
+  } else if (scenarioId === "stock-oversell-409" && oversellNoRefund) {
+    ga4Status = "warning";
+    ga4Http = 200;
+    ga4HttpText = "OK (Warn)";
+    ga4Pill = "WARN";
+    ga4Explanation =
+      "No GA4 refund event fired when the oversold order was cancelled, inflating reported net revenue.";
   }
 
-  const ga4Latency = deterministicJitter(ga4Diffs.length ? 62 : 49, `${traceId}-ga4`);
-  const ga4Passed = ga4Diffs.length === 0;
-  const stage4: PipelineStageResult = {
+  const ga4Latency = jitter(ga4Status === "failed" ? 61 : 44, `${traceId}-ga4`);
+  const stage5: PipelineStageResult = {
     id: "ga4",
-    order: 4,
-    name: "GA4 & GTM Event Collector",
-    shortName: "GA4 / GTM",
-    service: "sGTM + GA4 Measurement Protocol",
-    owner: "Storefront Agency & Analytics Engineering",
+    order: 5,
+    name: "GA4",
+    shortName: "GA4",
+    service: "sGTM + GA4 Collector",
+    owner: "Analytics Engineering",
     endpoint: "/api/pipeline/run?stage=ga4",
     method: "POST",
-    status: ga4Passed ? "passed" : "failed",
-    httpStatus: ga4Passed ? 200 : 400,
-    httpStatusText: ga4Passed ? "OK" : "Bad Request",
+    status: ga4Status,
+    httpStatus: ga4Http,
+    httpStatusText: ga4HttpText,
+    pillLabel: ga4Pill,
     latencyMs: ga4Latency,
+    stageExplanation: ga4Explanation,
     requestHeaders: {
       "content-type": "application/json",
       "x-orderpulse-trace-id": traceId,
-      "x-ga4-stream-id": "G-D2CPROD026",
-      "x-gtm-container": "GTM-N8ORDER",
+      "x-ga4-stream-id": "G-OPD2C2026",
     },
-    requestBody: ga4Body,
+    requestBody: ga4Payload,
     responseHeaders: {
       "content-type": "application/json",
-      "x-ga4-validation": ga4Passed ? "PASS" : "DROP_INVALID_SCHEMA",
+      "x-ga4-validation": ga4Status === "failed" ? "DROP_SCHEMA_ERR" : "PASS",
     },
-    responseBody: ga4Passed
-      ? {
-          status: "accepted",
-          measurement_protocol_status: "200_validated",
-          event: "purchase",
-          transaction_id: ecom?.transaction_id ?? scenario.orderId,
-          attributed_revenue_inr: ecom?.value ?? scenario.amountInr,
-          ads_conversions_synced: ["GA4", "Google Ads", "Meta CAPI"],
-        }
-      : {
-          error: "SCHEMA_VALIDATION_FAILED",
-          code: 400,
-          message:
-            "GA4 purchase event dropped by schema validator before forwarding to BigQuery export.",
-          validationMessages: ga4Diffs.map((d) => ({
-            fieldPath: d.fieldPath,
-            description: d.reason,
-            validationCode: "VALUE_INVALID",
-          })),
-          diffs: ga4Diffs,
-        },
+    responseBody:
+      ga4Status === "failed"
+        ? {
+            error: "GA4_SCHEMA_ERR",
+            code: 400,
+            message: "Purchase event failed validation before BigQuery export.",
+            diffs: ga4Diffs,
+          }
+        : {
+            status: "accepted",
+            transaction_id: scenario.orderId,
+            value: scenarioId === "ga4-revenue-drop" ? 549 : scenario.amountInr,
+            currency: "INR",
+            ...(scenarioId === "stock-oversell-409" && !oversellNoRefund
+              ? { refund_event_sent: true }
+              : {}),
+          },
     expectedSchema: scenario.expectedSchemas.ga4,
     diffs: ga4Diffs,
     suggestedFixPayload: scenario.suggestedFixes.ga4,
-    summary: ga4Passed
-      ? `GA4 purchase attributed cleanly (₹${Number(ecom?.value ?? scenario.amountInr).toLocaleString("en-IN")}) with valid transaction_id.`
-      : "GA4 dropped purchase event due to dataLayer schema mismatch.",
-    errorCode: ga4Passed ? undefined : "SCHEMA_VALIDATION_FAILED",
+    errorCode: ga4Status === "failed" ? "GA4_SCHEMA_ERR" : undefined,
   };
 
-  const stages = [stage1, stage2, stage3, stage4];
-  const failingStage = stages.find((s) => s.status === "failed") ?? null;
+  const stages = [stage1, stage2, stage3, stage4, stage5];
+  const hasFailure = stages.some((s) => s.status === "failed");
+  const failingStage =
+    stages.find((s) => s.id === "wms" && s.status === "failed") ??
+    stages.find((s) => s.status === "failed") ??
+    null;
+
   const totalLatencyMs = stages.reduce((sum, s) => sum + s.latencyMs, 0);
-  const allHealthy = failingStage === null;
+
+  // Build rich ordered Table Diff rows (mismatches first, then matching context rows)
+  const tableDiffs = buildTableDiffRows(
+    scenarioId,
+    mwPayload,
+    ga4Payload,
+    {
+      wmsScenarioSkuMismatch,
+      wmsScenarioRetryOff,
+      ga4ValueInvalid,
+      ga4CurrencyMissing,
+      oversellNoReservation,
+      oversellBadSyncMode,
+      oversellNoRefund,
+    }
+  );
+
+  const replayLog: ReplayExecutionLog | undefined = customPayload
+    ? {
+        executedAt,
+        httpStatus: hasFailure
+          ? `${failingStage?.httpStatus ?? 400} ${failingStage?.httpStatusText ?? "Error"}`
+          : scenarioId === "stock-oversell-409"
+            ? "201 Created"
+            : "200 OK",
+        idempotencyKey:
+          typeof mwPayload.reservation_id === "string"
+            ? `idem_${mwPayload.reservation_id}`
+            : `idem_${scenario.orderId}_${traceId.slice(-4)}`,
+        latencyMs: totalLatencyMs,
+        endpoint: "POST /api/pipeline/run",
+        summary: hasFailure
+          ? `Replay still rejected at ${failingStage?.name ?? "validation"} — check remaining mismatched field(s).`
+          : `All 5 stages passed cleanly. Revenue at risk cleared for ${scenario.orderId}.`,
+      }
+    : undefined;
 
   return {
     traceId,
@@ -495,22 +544,198 @@ export function runPipelineTrace(
     executedAt,
     orderId: scenario.orderId,
     amountInr: scenario.amountInr,
-    overallStatus: allHealthy ? "healthy" : "failed",
+    affectedLabel: hasFailure ? scenario.affectedLabel : "0 at risk · cleared",
+    overallStatus: hasFailure ? "failed" : "healthy",
     totalLatencyMs,
     failingStageId: failingStage?.id ?? null,
+    primaryEditStageId: scenario.primaryEditStageId,
     failingStageName: failingStage?.name ?? null,
-    failingOwner: failingStage?.owner ?? null,
-    severity: allHealthy ? "None" : scenario.severity,
-    revenueAtRiskInr: allHealthy ? 0 : scenario.revenueAtRiskInr,
-    estimatedAffectedOrders: allHealthy ? 0 : scenario.estimatedAffectedOrders,
+    failingOwner: hasFailure ? scenario.failingOwner : null,
+    severity: hasFailure ? scenario.severity : "None",
+    revenueAtRiskInr: hasFailure ? scenario.revenueAtRiskInr : 0,
+    plainEnglishSummary: scenario.plainEnglishSummary,
     wasCustomReplay: Boolean(customPayload),
+    replayLog,
     stages,
-    funnel: allHealthy ? scenario.funnelHealthy : scenario.funnelIncident,
+    tableDiffs,
+    funnel: hasFailure ? scenario.funnelIncident : scenario.funnelHealthy,
     sqlDiagnostics: scenario.sqlDiagnostics,
-    headline: allHealthy
-      ? customPayload
-        ? `Replay verified: all 4 pipeline stages passed (200 OK) for ${scenario.orderId}. Revenue risk cleared.`
-        : `Healthy end-to-end order trace across all 4 systems for ${scenario.orderId}.`
-      : `${failingStage.httpStatus} failure at ${failingStage.name} — ${failingStage.summary}`,
+    headline: hasFailure
+      ? `${failingStage?.pillLabel ?? "ERR"} at ${failingStage?.name ?? "Pipeline"} — ${scenario.affectedLabel}`
+      : `All 5 stages passed (200 OK) for ${scenario.orderId}`,
   };
+}
+
+function buildTableDiffRows(
+  scenarioId: ScenarioId,
+  mwPayload: Record<string, unknown>,
+  ga4Payload: Record<string, unknown>,
+  flags: {
+    wmsScenarioSkuMismatch: boolean;
+    wmsScenarioRetryOff: boolean;
+    ga4ValueInvalid: boolean;
+    ga4CurrencyMissing: boolean;
+    oversellNoReservation: boolean;
+    oversellBadSyncMode: boolean;
+    oversellNoRefund: boolean;
+  }
+): FieldDiffRow[] {
+  if (scenarioId === "wms-sku-mismatch") {
+    return [
+      {
+        fieldPath: "sku",
+        sent: typeof mwPayload.sku === "string" ? mwPayload.sku : null,
+        expected: "TEE-SUP-M",
+        verdict: flags.wmsScenarioSkuMismatch ? "mismatch" : "match",
+        reason: "WMS rejects retired -OLD SKU suffix with HTTP 422.",
+      },
+      {
+        fieldPath: "retry_on_422",
+        sent:
+          typeof mwPayload.retry_on_422 === "boolean"
+            ? mwPayload.retry_on_422
+            : null,
+        expected: true,
+        verdict: flags.wmsScenarioRetryOff ? "mismatch" : "match",
+        reason: "Must route to retry/DLQ instead of silent warning log.",
+      },
+      {
+        fieldPath: "order_id",
+        sent: "OP-7841",
+        expected: "OP-7841",
+        verdict: "match",
+        reason: "Matched across Storefront, Payment & WMS.",
+      },
+      {
+        fieldPath: "payment_status",
+        sent: "captured",
+        expected: "captured",
+        verdict: "match",
+        reason: "UPI capture verified with HMAC-SHA256.",
+      },
+      {
+        fieldPath: "amount_inr",
+        sent: 1148,
+        expected: 1148,
+        verdict: "match",
+        reason: "Rupee amount matches Razorpay paise value (114800).",
+      },
+    ];
+  }
+
+  if (scenarioId === "ga4-revenue-drop") {
+    return [
+      {
+        fieldPath: "value",
+        sent:
+          typeof ga4Payload.value === "number" ||
+          typeof ga4Payload.value === "string"
+            ? ga4Payload.value
+            : null,
+        expected: 549,
+        verdict: flags.ga4ValueInvalid ? "mismatch" : "match",
+        reason: "Rupees were divided by 100 in middleware.",
+      },
+      {
+        fieldPath: "currency",
+        sent:
+          typeof ga4Payload.currency === "string" ? ga4Payload.currency : null,
+        expected: "INR",
+        verdict: flags.ga4CurrencyMissing ? "mismatch" : "match",
+        reason: "Missing currency drops or invalidates GA4 revenue.",
+      },
+      {
+        fieldPath: "transaction_id",
+        sent: "OP-7836",
+        expected: "OP-7836",
+        verdict: "match",
+        reason: "Unique order ID present for deduplication.",
+      },
+      {
+        fieldPath: "event",
+        sent: "purchase",
+        expected: "purchase",
+        verdict: "match",
+        reason: "Valid GA4 e-commerce event name.",
+      },
+    ];
+  }
+
+  if (scenarioId === "stock-oversell-409") {
+    return [
+      {
+        fieldPath: "reservation_id",
+        sent:
+          typeof mwPayload.reservation_id === "string"
+            ? mwPayload.reservation_id
+            : null,
+        expected: "RSV-9917",
+        verdict: flags.oversellNoReservation ? "mismatch" : "match",
+        reason: "Checkout must lock unit before payment capture.",
+      },
+      {
+        fieldPath: "sync_mode",
+        sent:
+          typeof mwPayload.sync_mode === "string" ? mwPayload.sync_mode : null,
+        expected: "event_webhook",
+        verdict: flags.oversellBadSyncMode ? "mismatch" : "match",
+        reason: "15m polling lag allows concurrent marketplace oversell.",
+      },
+      {
+        fieldPath: "refund_event_sent",
+        sent:
+          typeof mwPayload.refund_event_sent === "boolean"
+            ? mwPayload.refund_event_sent
+            : null,
+        expected: true,
+        verdict: flags.oversellNoRefund ? "mismatch" : "match",
+        reason: "GA4 refund event required on oversell cancellation.",
+      },
+      {
+        fieldPath: "sku",
+        sent: "SHR-TRN-L",
+        expected: "SHR-TRN-L",
+        verdict: "match",
+        reason: "Valid active SKU across channels.",
+      },
+      {
+        fieldPath: "order_id",
+        sent: "OP-7829",
+        expected: "OP-7829",
+        verdict: "match",
+        reason: "Trace ID verified end-to-end.",
+      },
+    ];
+  }
+
+  return [
+    {
+      fieldPath: "order_id",
+      sent: "OP-7850",
+      expected: "OP-7850",
+      verdict: "match",
+      reason: "Matched across all 5 services.",
+    },
+    {
+      fieldPath: "sku",
+      sent: "POLO-SUP-BLK-L",
+      expected: "POLO-SUP-BLK-L",
+      verdict: "match",
+      reason: "Active SKU verified in WMS.",
+    },
+    {
+      fieldPath: "value",
+      sent: 1499,
+      expected: 1499,
+      verdict: "match",
+      reason: "Exact INR value matched in GA4.",
+    },
+    {
+      fieldPath: "currency",
+      sent: "INR",
+      expected: "INR",
+      verdict: "match",
+      reason: "ISO 4217 currency code present.",
+    },
+  ];
 }

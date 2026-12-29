@@ -13,20 +13,20 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "OrderPulse — D2C Middleware, Webhook & GA4 Incident Debugger",
+  title: "OrderPulse — Headless D2C Incident Debugger",
   description:
-    "Self-hosted internal operations debugger for headless Indian D2C brands. Trace Storefront Checkout, Razorpay HMAC webhooks, WMS order allocation, and GA4 dataLayer schema validation with live payload replay and AI escalation tickets.",
+    "Traces stuck orders across Storefront, Payment, Middleware, WMS & GA4, exposes exact payload mismatches, replays fixed events, and drafts vendor escalation tickets.",
   openGraph: {
-    title: "OrderPulse — D2C Middleware, Webhook & GA4 Incident Debugger",
+    title: "OrderPulse — Headless D2C Incident Debugger",
     description:
-      "Live 4-stage pipeline debugger, Mini-Postman payload replay, GA4 funnel & SQL diagnostics, and evidence-backed partner escalation tickets for Indian D2C operations.",
+      "5-stage headless D2C debugger with live Next.js API routes, unescaped payload diffs, proportional GA4 funnel & SQL diagnostics, and Gemini-ready escalation tickets.",
     type: "website",
   },
   twitter: {
     card: "summary_large_image",
-    title: "OrderPulse — D2C Middleware, Webhook & GA4 Incident Debugger",
+    title: "OrderPulse — Headless D2C Incident Debugger",
     description:
-      "Debug sale-day WMS 422s, GA4 purchase schema drops, and exchange 409 lock conflicts in real time.",
+      "Debug 422 WMS SKU rejects, 400 GA4 revenue drops, and 409 stock oversells live.",
   },
 };
 

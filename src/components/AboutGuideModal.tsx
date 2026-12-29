@@ -31,14 +31,12 @@ export function AboutGuideModal({ open, onClose }: AboutGuideModalProps) {
         onClose();
       }}
       onClick={(e) => {
-        // Close on backdrop click
         if (e.target === dialogRef.current) {
           onClose();
         }
       }}
       className="m-auto w-[calc(100%-2rem)] max-w-2xl rounded-2xl border border-slate-200 bg-white p-0 text-slate-900 shadow-2xl backdrop:bg-slate-950/45 backdrop:backdrop-blur-[2px]"
     >
-      {/* Modal Header */}
       <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
@@ -52,7 +50,7 @@ export function AboutGuideModal({ open, onClose }: AboutGuideModalProps) {
               About OrderPulse &amp; Quick Guide
             </h2>
             <p className="text-[11px] text-slate-500">
-              Interactive product &amp; operations walkthrough
+              5-stage headless D2C incident debugger
             </p>
           </div>
         </div>
@@ -61,32 +59,29 @@ export function AboutGuideModal({ open, onClose }: AboutGuideModalProps) {
           type="button"
           onClick={onClose}
           aria-label="Close modal"
-          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-transparent text-slate-500 hover:border-slate-200 hover:bg-slate-100 hover:text-slate-900 transition"
+          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition"
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
 
-      {/* Modal Content */}
-      <div className="max-h-[75vh] overflow-y-auto px-5 py-4 space-y-5 text-xs leading-relaxed text-slate-600">
-        {/* Section 1: Why This Was Built */}
+      <div className="max-h-[75vh] overflow-y-auto px-5 py-4 space-y-4 text-xs leading-relaxed text-slate-600">
         <section className="space-y-1.5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-900">
-            Why This Was Built
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-900">
+            Why It Exists
           </h3>
           <p>
-            Headless D2C brands rely on external partners across storefronts,
-            payment gateways, warehouse systems (WMS), and analytics. When a
-            sale-day order breaks, PMs need to isolate which system failed with
-            payload evidence before escalating. OrderPulse simulates that
-            end-to-end debugging workflow using real Next.js API routes.
+            Headless D2C brands split checkout across separate storefront,
+            payment, middleware, WMS, and analytics partners. When a customer
+            gets charged but the order never ships, teams lose hours in the
+            blame loop. OrderPulse isolates the exact broken hop and payload
+            mismatch before escalating.
           </p>
         </section>
 
-        {/* Section 2: 30-Second Interactive Walkthrough */}
         <section className="space-y-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-900">
-            30-Second Interactive Walkthrough
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-900">
+            30-Second Walkthrough
           </h3>
           <ol className="space-y-2">
             <li className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
@@ -95,15 +90,15 @@ export function AboutGuideModal({ open, onClose }: AboutGuideModalProps) {
               </span>
               <p>
                 <strong className="font-semibold text-slate-900">
-                  Pick a failing scenario
+                  Pick an open incident
                 </strong>{" "}
-                (<code className="font-mono text-slate-800">422 WMS Sync</code>,{" "}
-                <code className="font-mono text-slate-800">400 GA4 Drop</code>,
-                or{" "}
-                <code className="font-mono text-slate-800">
-                  409 Exchange Race
-                </code>
-                ) to trigger a live 4-stage trace.
+                (
+                <code className="font-mono text-slate-800">422 WMS SKU Reject</code>
+                ,{" "}
+                <code className="font-mono text-slate-800">400 GA4 Revenue Drop</code>
+                , or{" "}
+                <code className="font-mono text-slate-800">409 Stock Oversell</code>
+                ) to trigger a live 5-stage HTTP trace.
               </p>
             </li>
             <li className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
@@ -112,11 +107,10 @@ export function AboutGuideModal({ open, onClose }: AboutGuideModalProps) {
               </span>
               <p>
                 <strong className="font-semibold text-slate-900">
-                  Inspect &amp; fix the payload
+                  Inspect the failing stage &amp; payload diff
                 </strong>{" "}
-                in Tab 1 (<em>Edit &amp; Replay Payload</em> or click{" "}
-                <em>Auto-Fix &amp; Replay</em>) and watch the failing stage turn
-                green and <em>Revenue at Risk</em> drop.
+                in the Diff Table or switch to <em>Raw JSON &amp; Edit</em> to
+                see exact unescaped mismatches.
               </p>
             </li>
             <li className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
@@ -125,40 +119,41 @@ export function AboutGuideModal({ open, onClose }: AboutGuideModalProps) {
               </span>
               <p>
                 <strong className="font-semibold text-slate-900">
-                  Verify impact &amp; escalate
+                  Replay &amp; escalate
                 </strong>{" "}
-                in Tab 2 (<em>GA4 Funnel &amp; BigQuery SQL</em>) and Tab 3 (
-                <em>AI Partner Escalation Ticket</em> + copyable Postman cURL).
+                by clicking <em>Auto-Fix &amp; Replay</em> (watch KPIs &amp;
+                Revenue at Risk update live), or copy the SQL &amp; vendor
+                escalation ticket with live Postman cURL.
               </p>
             </li>
           </ol>
         </section>
 
-        {/* Section 3: Architecture */}
         <section className="space-y-1.5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-900">
-            Architecture
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-900">
+            Architecture &amp; Synthetic Data Note
           </h3>
           <p>
-            Live Next.js Route Handlers (
+            Runs real Next.js App Router Route Handlers (
             <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-800">
               POST /api/pipeline/run
-            </code>
-            ,{" "}
+            </code>{" "}
+            with Node <code className="font-mono text-slate-800">crypto</code>{" "}
+            HMAC-SHA256 verification and{" "}
             <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-800">
               POST /api/escalate
-            </code>
-            ), JSON schema diffing, GA4{" "}
-            <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-800">
-              dataLayer
             </code>{" "}
-            validation, and Gemini API ticket generation with deterministic
-            fallback.
+            powered by{" "}
+            <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-800">
+              GEMINI_MODEL || &apos;gemini-2.5-flash&apos;
+            </code>{" "}
+            with deterministic fallback). All orders, SKUs, and revenue metrics
+            are synthetic demo data for portfolio exploration — no customer PII
+            or external DB.
           </p>
         </section>
       </div>
 
-      {/* Section 4: Footer Credit */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs rounded-b-2xl">
         <span className="font-medium text-slate-700">Built by Aryan Vani</span>
         <div className="flex flex-wrap items-center gap-3">

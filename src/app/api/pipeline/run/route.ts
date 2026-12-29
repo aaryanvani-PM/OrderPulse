@@ -3,7 +3,13 @@ import { runPipelineTrace } from "@/lib/pipeline-engine";
 import { isValidScenarioId } from "@/lib/scenarios";
 import type { StageId } from "@/lib/types";
 
-const VALID_STAGE_IDS = new Set<StageId>(["storefront", "payment", "wms", "ga4"]);
+const VALID_STAGE_IDS = new Set<StageId>([
+  "storefront",
+  "payment",
+  "middleware",
+  "wms",
+  "ga4",
+]);
 
 export async function POST(request: NextRequest) {
   try {
@@ -13,12 +19,16 @@ export async function POST(request: NextRequest) {
       customPayload?: unknown;
     } | null;
 
-    if (!body || typeof body.scenarioId !== "string" || !isValidScenarioId(body.scenarioId)) {
+    if (
+      !body ||
+      typeof body.scenarioId !== "string" ||
+      !isValidScenarioId(body.scenarioId)
+    ) {
       return NextResponse.json(
         {
           error: "INVALID_SCENARIO_ID",
           message:
-            "Expected scenarioId to be one of: wms-sku-mismatch, ga4-schema-drop, exchange-race-409, healthy-order.",
+            "Expected scenarioId to be one of: wms-sku-mismatch, ga4-revenue-drop, stock-oversell-409, healthy-order.",
         },
         { status: 400 }
       );
@@ -50,8 +60,6 @@ export async function POST(request: NextRequest) {
 
     const trace = runPipelineTrace(body.scenarioId, customPayload, targetStageId);
 
-    // Always return HTTP 200 for the orchestrator trace envelope so browser DevTools shows
-    // the structured trace cleanly while each stage embeds its real downstream HTTP status.
     return NextResponse.json(trace, {
       status: 200,
       headers: {
@@ -64,7 +72,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         error: "PIPELINE_EXECUTION_ERROR",
-        message: err instanceof Error ? err.message : "Unexpected error executing pipeline.",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Unexpected error executing pipeline.",
       },
       { status: 500 }
     );

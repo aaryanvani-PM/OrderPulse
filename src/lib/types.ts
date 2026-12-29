@@ -1,19 +1,22 @@
 export type ScenarioId =
   | "wms-sku-mismatch"
-  | "ga4-schema-drop"
-  | "exchange-race-409"
+  | "ga4-revenue-drop"
+  | "stock-oversell-409"
   | "healthy-order";
 
-export type StageId = "storefront" | "payment" | "wms" | "ga4";
+export type StageId = "storefront" | "payment" | "middleware" | "wms" | "ga4";
 
-export type StageStatus = "passed" | "failed" | "warning" | "skipped";
+export type StageStatus = "passed" | "warning" | "failed";
 
 export type Severity = "P0 - Critical" | "P1 - High" | "P2 - Medium" | "None";
 
-export interface FieldDiff {
+export type DiffPrimitive = string | number | boolean | null;
+
+export interface FieldDiffRow {
   fieldPath: string;
-  expected: string | number | boolean | null;
-  received: string | number | boolean | null;
+  sent: DiffPrimitive;
+  expected: DiffPrimitive;
+  verdict: "match" | "mismatch";
   reason: string;
 }
 
@@ -29,15 +32,16 @@ export interface PipelineStageResult {
   status: StageStatus;
   httpStatus: number;
   httpStatusText: string;
+  pillLabel: string;
   latencyMs: number;
+  stageExplanation: string;
   requestHeaders: Record<string, string>;
   requestBody: Record<string, unknown>;
   responseHeaders: Record<string, string>;
   responseBody: Record<string, unknown>;
   expectedSchema: Record<string, unknown>;
-  diffs: FieldDiff[];
+  diffs: FieldDiffRow[];
   suggestedFixPayload?: Record<string, unknown>;
-  summary: string;
   errorCode?: string;
 }
 
@@ -45,59 +49,57 @@ export interface FunnelStep {
   step: "PDP View" | "Add to Cart" | "Begin Checkout" | "Purchase Tracked";
   eventName: string;
   sessions: number;
-  conversionFromPrevPct: number;
   conversionFromTopPct: number;
-  status: "healthy" | "drop-off" | "impacted";
+  conversionFromPrevPct: number;
+  status: "healthy" | "leak" | "warn";
   note: string;
 }
 
 export interface AffectedOrderRow {
   orderId: string;
-  timestampIst: string;
-  skuCode: string;
-  paymentStatus: "CAPTURED" | "AUTHORIZED";
-  paymentMethod: string;
+  sku: string;
   amountInr: number;
-  wmsStatus: "SYNCED" | "REJECTED_422" | "LOCK_CONFLICT_409";
-  ga4Status: "MATCHED" | "DROPPED_SCHEMA";
-  rootCauseTag: string;
+  payment: string;
+  downstreamState: string;
+  issue: string;
 }
 
 export interface SqlDiagnostics {
   title: string;
-  postgresQuery: string;
-  bigqueryQuery: string;
+  countLabel: string;
+  query: string;
   affectedOrders: AffectedOrderRow[];
-  summaryNote: string;
 }
 
 export interface ScenarioDefinition {
   id: ScenarioId;
   title: string;
-  shortTitle: string;
-  subtitle: string;
+  pillCode: string;
+  pillName: string;
   badgeLabel: string;
-  expectedHttpCode: number;
   severity: Severity;
-  failingStageId: StageId | null;
   failingOwner: string | null;
+  primaryEditStageId: StageId;
   orderId: string;
-  customerName: string;
-  city: string;
   amountInr: number;
-  estimatedAffectedOrders: number;
+  affectedLabel: string;
   revenueAtRiskInr: number;
-  baselineKpiImpact: {
-    checkoutDropPct: number;
-    wmsDropPct: number;
-    ga4DropPct: number;
-  };
+  plainEnglishSummary: string;
   defaultPayloads: Record<StageId, Record<string, unknown>>;
   expectedSchemas: Record<StageId, Record<string, unknown>>;
   suggestedFixes: Partial<Record<StageId, Record<string, unknown>>>;
   funnelHealthy: FunnelStep[];
   funnelIncident: FunnelStep[];
   sqlDiagnostics: SqlDiagnostics;
+}
+
+export interface ReplayExecutionLog {
+  executedAt: string;
+  httpStatus: string;
+  idempotencyKey: string;
+  latencyMs: number;
+  endpoint: string;
+  summary: string;
 }
 
 export interface PipelineTrace {
@@ -107,16 +109,20 @@ export interface PipelineTrace {
   executedAt: string;
   orderId: string;
   amountInr: number;
-  overallStatus: "healthy" | "degraded" | "failed";
+  affectedLabel: string;
+  overallStatus: "healthy" | "failed";
   totalLatencyMs: number;
   failingStageId: StageId | null;
+  primaryEditStageId: StageId;
   failingStageName: string | null;
   failingOwner: string | null;
   severity: Severity;
   revenueAtRiskInr: number;
-  estimatedAffectedOrders: number;
+  plainEnglishSummary: string;
   wasCustomReplay: boolean;
+  replayLog?: ReplayExecutionLog;
   stages: PipelineStageResult[];
+  tableDiffs: FieldDiffRow[];
   funnel: FunnelStep[];
   sqlDiagnostics: SqlDiagnostics;
   headline: string;
@@ -125,24 +131,25 @@ export interface PipelineTrace {
 export interface EscalationTicket {
   ticketId: string;
   generatedAt: string;
-  generatorSource: "gemini-2.5-flash" | "deterministic-fallback";
+  generatorSource: string;
   fallbackReason?: string;
-  assignTo: string;
-  ccTeams: string[];
-  severity: Severity;
   title: string;
+  severity: Severity;
+  owningPartner: string;
+  ccTeams: string[];
+  rootCause: string;
   businessImpact: string;
-  rootCauseSummary: string;
-  payloadEvidence: {
+  actionItems: string[];
+  acceptanceCriteria: string[];
+  attachedEvidence: {
+    orderId: string;
+    sqlCount: string;
     stageName: string;
     httpStatus: string;
     endpoint: string;
-    failingFields: FieldDiff[];
+    failingDiffs: FieldDiffRow[];
   };
-  stepsToReproduce: string[];
   curlCommand: string;
-  mitigationPlan: string[];
-  rollbackPlan: string;
   markdown: string;
 }
 

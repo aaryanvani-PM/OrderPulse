@@ -8,7 +8,6 @@ import {
   HelpCircle,
   Loader2,
   Play,
-  RotateCcw,
   TrendingUp,
 } from "lucide-react";
 import { SCENARIOS, SCENARIO_MAP } from "@/lib/scenarios";
@@ -41,7 +40,7 @@ interface OrderPulseDashboardProps {
 export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) {
   const [trace, setTrace] = useState<PipelineTrace>(initialTrace);
   const [selectedStageId, setSelectedStageId] = useState<StageId>(
-    initialTrace.failingStageId ?? "wms"
+    initialTrace.failingStageId ?? initialTrace.primaryEditStageId
   );
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("payload");
   const [isRunningTrace, setIsRunningTrace] = useState(false);
@@ -56,35 +55,30 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
   const [isAboutOpen, setIsAboutOpen] = useState(false);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const incidentScenarios = useMemo(
-    () => SCENARIOS.filter((s) => s.failingStageId !== null),
+  const openIncidents = useMemo(
+    () => SCENARIOS.filter((s) => s.severity !== "None"),
     []
   );
 
+  // Exact reconciled KPI math
   const kpiMetrics = useMemo(() => {
-    let checkoutDrop = 0;
-    let wmsDrop = 0;
-    let ga4Drop = 0;
-    let revenueAtRisk = 0;
+    const wmsFixed = resolvedScenarioIds.has("wms-sku-mismatch");
+    const ga4Fixed = resolvedScenarioIds.has("ga4-revenue-drop");
 
-    for (const scenario of incidentScenarios) {
-      if (!resolvedScenarioIds.has(scenario.id)) {
-        checkoutDrop += scenario.baselineKpiImpact.checkoutDropPct;
-        wmsDrop += scenario.baselineKpiImpact.wmsDropPct;
-        ga4Drop += scenario.baselineKpiImpact.ga4DropPct;
-        revenueAtRisk += scenario.revenueAtRiskInr;
-      }
-    }
+    const revenueAtRiskInr = openIncidents.reduce(
+      (sum, s) => (resolvedScenarioIds.has(s.id) ? sum : sum + s.revenueAtRiskInr),
+      0
+    );
 
     return {
-      checkoutCompletionPct: Math.max(0, 99.4 - checkoutDrop),
-      wmsSyncSuccessPct: Math.max(0, 99.6 - wmsDrop),
-      ga4EventMatchPct: Math.max(0, 99.1 - ga4Drop),
-      revenueAtRiskInr: revenueAtRisk,
+      checkoutCompletionPct: 84.2,
+      wmsSyncSuccessPct: wmsFixed ? 99.4 : 96.8,
+      ga4PurchaseMatchPct: ga4Fixed ? 99.1 : 91.4,
+      revenueAtRiskInr,
       resolvedCount: resolvedScenarioIds.size,
-      totalIncidentScenarios: incidentScenarios.length,
+      totalIncidentScenarios: openIncidents.length,
     };
-  }, [incidentScenarios, resolvedScenarioIds]);
+  }, [openIncidents, resolvedScenarioIds]);
 
   const executePipeline = useCallback(
     async (
@@ -130,13 +124,13 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
         } else if (options?.targetStageId) {
           setSelectedStageId(options.targetStageId);
         } else {
-          setSelectedStageId("wms");
+          setSelectedStageId(nextTrace.primaryEditStageId);
         }
 
         setResolvedScenarioIds((prev) => {
           const next = new Set(prev);
-          const scenarioDef = incidentScenarios.find((s) => s.id === scenarioId);
-          if (scenarioDef) {
+          const isOpenIncident = openIncidents.some((s) => s.id === scenarioId);
+          if (isOpenIncident) {
             if (nextTrace.overallStatus === "healthy") {
               next.add(scenarioId);
             } else if (!options?.isReplay) {
@@ -156,22 +150,26 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
         setIsReplaying(false);
       }
     },
-    [incidentScenarios]
+    [openIncidents]
   );
 
   const handleQuickAutoFix = useCallback(() => {
-    const failingStage = trace.stages.find((s) => s.status === "failed");
-    const suggested =
-      failingStage?.suggestedFixPayload ??
-      (failingStage ? SCENARIO_MAP[trace.scenarioId].suggestedFixes[failingStage.id] : undefined);
-    if (!failingStage || !suggested) return;
+    const scenario = SCENARIO_MAP[trace.scenarioId];
+    const targetStageId = scenario.primaryEditStageId;
+    const suggested = scenario.suggestedFixes[targetStageId];
+    if (!suggested) return;
 
     executePipeline(trace.scenarioId, {
-      targetStageId: failingStage.id,
+      targetStageId,
       customPayload: suggested,
       isReplay: true,
     });
-  }, [executePipeline, trace]);
+  }, [executePipeline, trace.scenarioId]);
+
+  const handleResetAll = useCallback(() => {
+    setResolvedScenarioIds(new Set());
+    executePipeline(trace.scenarioId);
+  }, [executePipeline, trace.scenarioId]);
 
   const handleGenerateTicket = useCallback(async () => {
     setIsGeneratingTicket(true);
@@ -223,14 +221,17 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
 
   const selectedStage =
     trace.stages.find((s) => s.id === selectedStageId) ?? trace.stages[0];
+  const mismatchCount = trace.tableDiffs.filter(
+    (d) => d.verdict === "mismatch"
+  ).length;
 
   return (
     <div className="min-h-screen w-full bg-[#F8FAFC] text-slate-900 overflow-x-hidden">
       <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-3 space-y-2.5 overflow-x-hidden">
-        {/* Compact Top Header with 1-line description */}
+        {/* Compact Top Header */}
         <header className="flex min-w-0 items-start sm:items-center justify-between gap-3">
-          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-            <span className="mt-0.5 sm:mt-0 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
               <Activity className="h-3.5 w-3.5" aria-hidden="true" />
             </span>
             <div className="min-w-0">
@@ -246,13 +247,19 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
                   Live API
                 </span>
               </div>
-              <p className="mt-0.5 text-xs text-slate-500 truncate max-w-full">
-                Headless D2C Incident Debugger — Simulates cross-system failures across Storefront, Payment Webhooks, WMS &amp; GA4, replays fixed JSON payloads, and drafts partner escalation tickets.
+              <p className="mt-0.5 text-xs leading-snug text-slate-500 line-clamp-2 max-w-3xl">
+                Headless D2C Incident Debugger — Traces stuck orders across
+                Storefront, Payment, Middleware, WMS &amp; GA4, exposes exact
+                payload mismatches, replays fixed events, and drafts vendor
+                escalation tickets.
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <span className="hidden lg:inline-flex items-center rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-600 tabular-nums">
+              {trace.traceId}
+            </span>
             <button
               type="button"
               onClick={() => setIsAboutOpen(true)}
@@ -261,23 +268,6 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
               <HelpCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="hidden sm:inline">About &amp; Guide</span>
             </button>
-            <span className="hidden lg:inline-flex items-center rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-600 tabular-nums">
-              {trace.traceId}
-            </span>
-            {resolvedScenarioIds.size > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setResolvedScenarioIds(new Set());
-                  executePipeline(trace.scenarioId);
-                }}
-                aria-label="Reset resolved incidents"
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition"
-              >
-                <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                <span className="hidden md:inline">Reset</span>
-              </button>
-            )}
             <button
               type="button"
               onClick={() => executePipeline(trace.scenarioId)}
@@ -304,48 +294,42 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
             </div>
           )}
 
-          {/* Unified Single KPI Strip */}
+          {/* Unified KPI Bar with Exact Reconciled Math */}
           <KpiStrip
             checkoutCompletionPct={kpiMetrics.checkoutCompletionPct}
             wmsSyncSuccessPct={kpiMetrics.wmsSyncSuccessPct}
-            ga4EventMatchPct={kpiMetrics.ga4EventMatchPct}
+            ga4PurchaseMatchPct={kpiMetrics.ga4PurchaseMatchPct}
             revenueAtRiskInr={kpiMetrics.revenueAtRiskInr}
             resolvedCount={kpiMetrics.resolvedCount}
             totalIncidentScenarios={kpiMetrics.totalIncidentScenarios}
+            onResetAll={handleResetAll}
           />
 
-          {/* Subtle Micro-Guidance + Single-Row Segmented Scenario Bar */}
-          <div className="space-y-1.5 min-w-0">
-            <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400 truncate">
-              1. Select an incident scenario → 2. Inspect failing stage → 3. Fix payload or generate partner ticket
-            </p>
-            <ScenarioSwitcher
-              scenarios={SCENARIOS}
-              activeScenarioId={trace.scenarioId}
-              resolvedScenarioIds={resolvedScenarioIds}
-              isLoading={isRunningTrace}
-              onSelectAndRun={(id) => executePipeline(id)}
-            />
-          </div>
+          {/* Compact 4-Scenario Segmented Row */}
+          <ScenarioSwitcher
+            scenarios={SCENARIOS}
+            activeScenarioId={trace.scenarioId}
+            resolvedScenarioIds={resolvedScenarioIds}
+            isLoading={isRunningTrace}
+            onSelectAndRun={(id) => executePipeline(id)}
+          />
 
-          {/* Compact 4-Stage Pipeline Stepper + 1-Line Alert Bar */}
+          {/* Compact 5-Stage Pipeline Trace + 1-Line Stage Detail Strip */}
           <PipelineTraceView
             trace={trace}
             selectedStageId={selectedStageId}
             isReplaying={isReplaying}
             onSelectStage={(stageId) => {
               setSelectedStageId(stageId);
-              setActiveTab("payload");
             }}
             onQuickAutoFix={handleQuickAutoFix}
           />
 
-          {/* 3-Tab Diagnostic Workspace — Visual Hero Above the Fold */}
+          {/* 3-Tab Diagnostic Workspace */}
           <section
             aria-label="Diagnostic Workspace"
             className="w-full min-w-0 rounded-xl border border-slate-200 bg-white overflow-hidden"
           >
-            {/* Clean Underline Tab Bar (Stripe / Linear style) */}
             <div
               role="tablist"
               aria-label="Diagnostic tools"
@@ -375,9 +359,9 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
                   >
                     <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>{tab.label}</span>
-                    {tab.id === "payload" && selectedStage.diffs.length > 0 && (
+                    {tab.id === "payload" && mismatchCount > 0 && (
                       <span className="ml-0.5 rounded-full bg-rose-100 px-1.5 py-0 font-mono text-[10px] font-semibold text-rose-700 leading-4">
-                        {selectedStage.diffs.length}
+                        {mismatchCount}
                       </span>
                     )}
                   </button>
@@ -385,7 +369,6 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
               })}
             </div>
 
-            {/* Tab Panels */}
             <div
               role="tabpanel"
               aria-labelledby="tab-payload"
@@ -394,6 +377,7 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
               <div className="p-3 sm:p-4 min-w-0">
                 <PayloadDiffTab
                   key={`${trace.traceId}-${selectedStage.id}`}
+                  trace={trace}
                   stage={selectedStage}
                   isReplaying={isReplaying}
                   onReplayPayload={(stageId, customPayload) =>
@@ -403,6 +387,7 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
                       isReplay: true,
                     })
                   }
+                  onQuickAutoFix={handleQuickAutoFix}
                   onResetScenario={() => executePipeline(trace.scenarioId)}
                 />
               </div>
@@ -436,13 +421,12 @@ export function OrderPulseDashboard({ initialTrace }: OrderPulseDashboardProps) 
           </section>
         </main>
 
-        {/* Minimal Footer */}
-        <footer className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 pt-2 pb-1 text-[11px] text-slate-400">
+        <footer className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 pt-1 pb-1 text-[11px] text-slate-400">
           <p className="min-w-0 truncate">
-            OrderPulse · Next.js App Router Route Handlers · HMAC-SHA256 Webhook
-            Verifier · GA4 Schema Validator · Gemini 2.5 Flash (fallback ready)
+            OrderPulse · Synthetic demo orders · Real Next.js API routes &amp;
+            HMAC-SHA256 verification
           </p>
-          <p className="font-mono shrink-0">In-Memory · Zero DB</p>
+          <p className="font-mono shrink-0">Built by Aryan Vani</p>
         </footer>
       </div>
 
